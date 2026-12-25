@@ -1,9 +1,9 @@
-name: Build Android APK
+name: Build Android Debug APK
 
 # 触发（节省 Actions 配额策略）：
-#   push tag v*                      → 必定构建 + 签名 + 创建 GitHub Release
-#   workflow_dispatch                → 手动触发，可勾"签名 / 发布 Release"
-#   pull_request（非 Draft）         → 使用公开开发密钥签名
+#   push tag v*                      → 构建 Debug APK
+#   workflow_dispatch                → 手动构建 Debug APK
+#   pull_request（非 Draft）         → 构建 Debug APK
 #   schedule（每周一）               → 刷新 main 上 deps/Qt/ccache/Gradle 基线缓存，防止 7 天过期与 PR 冷编
 #   push 到 main（提交含 [build-apk]） → 显式请求构建（普通代码/文档 push 跳过不计费）
 on:
@@ -12,7 +12,7 @@ on:
   push:
     branches: [main]
     tags: ['v*']
-    # tag push 不受 paths 过滤影响，发版必定触发。
+    # tag push 不受 paths 过滤影响，Debug APK 构建仍会触发。
     paths:
       - 'obs-studio/**'
       - '!obs-studio/**/*.md'
@@ -48,31 +48,18 @@ on:
       - '!scripts/build-frontend-apk-wsl.sh'
       - '.github/workflows/build-apk.yml'
   workflow_dispatch:
-    inputs:
-      sign:
-        description: '用 Secrets 里的密钥签名（需先配好 4 个 Secrets）'
-        type: boolean
-        default: true
-      create_release:
-        description: '构建成功后创建 GitHub Release 并上传 APK'
-        type: boolean
-        default: false
-      release_tag:
-        description: '手动创建 Release 时的 tag 名（留空则自动按 AndroidManifest.xml 使用 v<versionName>）'
-        type: string
-        default: ''
 
-# 同一 ref 的重复触发取消旧任务。tag 不取消：避免发出半截 Release。
+# 同一 ref 的重复触发取消旧任务。
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Build arm64-v8a APK
+    name: Build arm64-v8a Debug APK
     if: |
       startsWith(github.ref, 'refs/tags/v') ||
       github.event_name == 'workflow_dispatch' ||
@@ -83,12 +70,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
 
-    # 只在打 tag 或手动勾选发布时用到 contents:write 创建 Release。
-    permissions:
-      contents: write
-
     env:
       DL_ROOT: ${{ github.workspace }}/../obs-dl
+      APK_BUILD_TYPE: debug
 
     steps:
       - uses: actions/checkout@v5
@@ -216,84 +200,7 @@ jobs:
           restore-keys: |
             obsccache-v2-${{ runner.os }}-ndk${{ env.NDK_VERSION }}-qt${{ env.QT_VERSION }}-
 
-      # 独立一步恢复密钥：这样"有没有密钥"的判断只在一处，构建步骤里不再套条件表达式。
-      - name: Restore signing keystore from secrets
-        id: keystore
-        if: |
-          github.event_name != 'pull_request' &&
-          github.event_name != 'schedule' &&
-          (github.event_name != 'workflow_dispatch' || inputs.sign || inputs.create_release)
-        env:
-          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_SIGN: ${{ inputs.sign }}
-          INPUT_CREATE_RELEASE: ${{ inputs.create_release }}
-          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
-          REQUIRE_RELEASE_SIGNING: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.create_release) }}
-        run: |
-          set -euo pipefail
-          if [ "${EVENT_NAME:-}" = "workflow_dispatch" ] && [ "${INPUT_CREATE_RELEASE:-false}" = "true" ] && [ "${INPUT_SIGN:-false}" != "true" ]; then
-            echo "FATAL: 手动发布 Release（create_release=true）必须同时勾选 sign=true" >&2
-            exit 1
-          fi
-          if [ "${REQUIRE_RELEASE_SIGNING:-false}" = "true" ]; then
-            RELEASE_TAG=""
-            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-              RELEASE_TAG="${GITHUB_REF#refs/tags/}"
-            elif [ -n "${INPUT_RELEASE_TAG:-}" ]; then
-              RELEASE_TAG="$INPUT_RELEASE_TAG"
-            else
-              VER_NAME="$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' obs-studio/frontend/cmake/android/AndroidManifest.xml | head -1)"
-              [ -n "$VER_NAME" ] && RELEASE_TAG="v$VER_NAME"
-            fi
-            if [ -z "$RELEASE_TAG" ]; then
-              echo "FATAL: 无法解析本次 Release 的 tag 名" >&2
-              exit 1
-            fi
-            if [[ "$GITHUB_REF" != "refs/tags/$RELEASE_TAG" ]]; then
-              PEEL_SHA="$(git ls-remote --tags origin "refs/tags/$RELEASE_TAG^{}" | awk '{print $1}')"
-              DIRECT_SHA="$(git ls-remote --tags origin "refs/tags/$RELEASE_TAG" | awk '{print $1}')"
-              EXISTING_SHA="${PEEL_SHA:-$DIRECT_SHA}"
-              if [ -n "$EXISTING_SHA" ] && [ "$EXISTING_SHA" != "$GITHUB_SHA" ]; then
-                echo "FATAL: 远端 tag '$RELEASE_TAG' 已指向 $EXISTING_SHA，与当前构建提交 $GITHUB_SHA 不一致" >&2
-                exit 1
-              fi
-            fi
-          fi
-          if [ -z "${KEYSTORE_B64:-}" ]; then
-            if [ "${REQUIRE_RELEASE_SIGNING:-false}" = "true" ]; then
-              echo "FATAL: 发版构建（tag / create_release）必须配置 ANDROID_KEYSTORE_BASE64 等签名 Secrets" >&2
-              exit 1
-            fi
-            echo "未配置 ANDROID_KEYSTORE_BASE64 —— 本次将只产出未签名 APK"
-            echo "available=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          for var in STORE_PASS KEY_ALIAS KEY_PASS; do
-            if [ -z "${!var:-}" ]; then
-              echo "FATAL: 已配置 ANDROID_KEYSTORE_BASE64，但缺少对应的签名 Secret（$var）" >&2
-              exit 1
-            fi
-          done
-          # tr -d 去掉换行：粘贴 Secrets 时很容易带回车，解码出来就是坏文件。
-          printf '%s' "$KEYSTORE_B64" | tr -d '\n\r' | base64 -d > "$RUNNER_TEMP/release.jks"
-          chmod 600 "$RUNNER_TEMP/release.jks"
-          # 立刻验一次：口令错/文件坏在这里暴露，而不是等到最后签名那一步。
-          keytool -list -keystore "$RUNNER_TEMP/release.jks" \
-            -storepass:env STORE_PASS \
-            -alias "$KEY_ALIAS" >/dev/null
-          echo "密钥库可用"
-          echo "available=true" >> "$GITHUB_OUTPUT"
-
       - name: Build APK
-        env:
-          SIGN_KEYSTORE: ${{ (github.event_name == 'pull_request' || github.event_name == 'schedule') && format('{0}/scripts/signing/debug.keystore', github.workspace) || (steps.keystore.outputs.available == 'true' && format('{0}/release.jks', runner.temp) || '') }}
-          SIGN_KEY_ALIAS: ${{ (github.event_name == 'pull_request' || github.event_name == 'schedule') && 'androiddebugkey' || secrets.ANDROID_KEY_ALIAS }}
-          SIGN_STORE_PASS: ${{ (github.event_name == 'pull_request' || github.event_name == 'schedule') && 'android' || secrets.ANDROID_KEYSTORE_PASSWORD }}
-          SIGN_KEY_PASS: ${{ (github.event_name == 'pull_request' || github.event_name == 'schedule') && 'android' || secrets.ANDROID_KEY_PASSWORD }}
         run: bash scripts/ci-build-android.sh
 
       - name: Save ccache objects
@@ -305,109 +212,41 @@ jobs:
 
       - name: Locate APK and checksum
         id: apk
-        env:
-          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
-          CREATE_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.create_release }}
         run: |
           set -euo pipefail
-          # 脚本把最终产物路径写在这个文件里（签名过就是签名包，否则是未签名包）。
+          # The build script records the Gradle-signed Debug APK path.
           APK_FILE="$(cat build-fe-arm64-v8a-ci/.final-apk-path)"
           [ -f "$APK_FILE" ] || { echo "FATAL: 路径文件指向的 APK 不存在：$APK_FILE"; exit 1; }
           SHA="$(sha256sum "$APK_FILE" | cut -d' ' -f1)"
           SIZE="$(stat -c %s "$APK_FILE")"
-          # 判定"是否签名"要按**文件名精确比对**，不能用 *release.apk 这类通配：
-          # 未签名包的路径里也常含 "release"（.../outputs/apk/release/xxx-unsigned.apk），
-          # 通配会把未签名的包误判成已签名，进而把一个装不上的包发成 Release。
-          SIGNED="no"
-          if [ "$(basename "$APK_FILE")" = "OBS-Android-arm64-v8a-release.apk" ]; then
-            SIGNED="yes"
-          fi
-          RELEASE_TAG=""
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            RELEASE_TAG="${GITHUB_REF#refs/tags/}"
-          elif [ "${CREATE_RELEASE:-false}" = "true" ]; then
-            if [ -n "${INPUT_RELEASE_TAG:-}" ]; then
-              RELEASE_TAG="$INPUT_RELEASE_TAG"
-            else
-              VER_NAME="$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' obs-studio/frontend/cmake/android/AndroidManifest.xml | head -1)"
-              if [ -n "$VER_NAME" ]; then
-                RELEASE_TAG="v$VER_NAME"
-              fi
-            fi
-            if [ -z "$RELEASE_TAG" ]; then
-              echo "FATAL: 无法解析本次 Release 的 tag 名" >&2
-              exit 1
-            fi
-            if [[ "$GITHUB_REF" != "refs/tags/$RELEASE_TAG" ]]; then
-              PEEL_SHA="$(git ls-remote --tags origin "refs/tags/$RELEASE_TAG^{}" | awk '{print $1}')"
-              DIRECT_SHA="$(git ls-remote --tags origin "refs/tags/$RELEASE_TAG" | awk '{print $1}')"
-              EXISTING_SHA="${PEEL_SHA:-$DIRECT_SHA}"
-              if [ -n "$EXISTING_SHA" ] && [ "$EXISTING_SHA" != "$GITHUB_SHA" ]; then
-                echo "FATAL: 远端 tag '$RELEASE_TAG' 已指向 $EXISTING_SHA，与当前构建提交 $GITHUB_SHA 不一致" >&2
-                exit 1
-              fi
-            fi
-          fi
           {
             echo "path=$APK_FILE"
             echo "name=$(basename "$APK_FILE")"
             echo "sha256=$SHA"
-            echo "signed=$SIGNED"
-            echo "release_tag=$RELEASE_TAG"
           } >> "$GITHUB_OUTPUT"
           echo "APK       : $APK_FILE"
           echo "SHA-256   : $SHA"
-          echo "签名      : $SIGNED"
           {
-            echo "### APK 构建完成"
+            echo "### Debug APK 构建完成"
             echo ""
             echo "| 项 | 值 |"
             echo "| --- | --- |"
             echo "| 文件 | \`$(basename "$APK_FILE")\` |"
             echo "| SHA-256 | \`$SHA\` |"
             echo "| 大小 | $SIZE 字节 |"
-            echo "| 已签名 | $SIGNED |"
+            echo "| Build type | Debug |"
             echo "| ABI / API | arm64-v8a / minSdk 29 |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # Release 资产不计入 Actions Artifact 500 MB 存储配额，发版及定时缓存预热均跳过重复的 artifact 上传。
       - name: Upload APK artifact
-        if: |
-          github.event_name != 'schedule' &&
-          !(steps.apk.outputs.signed == 'yes' && steps.apk.outputs.release_tag != '')
+        if: github.event_name != 'schedule'
         uses: actions/upload-artifact@v4
         with:
-          name: obs-android-apk-${{ github.sha }}
+          name: obs-android-debug-apk-${{ github.sha }}
           path: ${{ steps.apk.outputs.path }}
           if-no-files-found: error
           retention-days: 3
           compression-level: 0
-
-      - name: Create GitHub Release
-        # 只在打 v* tag 时发布（手动触发要先勾 create_release）；
-        # 且必须真的签过名并有有效 tag_name —— 发一个装不上的包比不发更糟。
-        if: |
-          steps.apk.outputs.signed == 'yes' &&
-          steps.apk.outputs.release_tag != ''
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.apk.outputs.release_tag }}
-          target_commitish: ${{ github.sha }}
-          files: ${{ steps.apk.outputs.path }}
-          generate_release_notes: true
-          body: |
-            OBS for Android —— arm64-v8a 自签名 release 包（用仓库维护者自己的密钥签名）。
-
-            | 项 | 值 |
-            | --- | --- |
-            | 文件 | `${{ steps.apk.outputs.name }}` |
-            | SHA-256 | `${{ steps.apk.outputs.sha256 }}` |
-
-            安装：`adb install -r <apk>`。此包与仓库里的 debug 测试包**签名不同**，
-            覆盖安装前请先备份配置（跨签名升级需要先卸载，用户数据会丢）。
-
-            未在真机验证的范围见仓库 README 的 Limitations 一节。
-          fail_on_unmatched_files: true
 
       # ---- 失败诊断：生成摘要并与构建日志合并单包上传 ----
       - name: 失败时诊断

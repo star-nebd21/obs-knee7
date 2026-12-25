@@ -115,26 +115,36 @@ def clean_android_intermediates(frontend_dir: Path, android_build: Path, abi: st
             target.unlink()
 
 
-def locate_unsigned_apk(android_build: Path, fallback_apk: Path) -> Path:
+def locate_apk(android_build: Path, fallback_apk: Path, build_type: str) -> Path:
     candidates: list[Path] = []
-    release_dir = android_build / "build" / "outputs" / "apk" / "release"
-    if release_dir.is_dir():
+    variant_dir = android_build / "build" / "outputs" / "apk" / build_type
+    if variant_dir.is_dir():
+        apk_pattern = "*-unsigned.apk" if build_type == "release" else "*.apk"
         candidates = sorted(
-            (p for p in release_dir.rglob("*-unsigned.apk") if p.is_file()),
+            (p for p in variant_dir.rglob(apk_pattern) if p.is_file()),
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )
     if not candidates and android_build.is_dir():
         candidates = sorted(
-            (p for p in android_build.rglob("*-unsigned.apk") if p.is_file()),
+            (
+                p
+                for p in android_build.rglob("*.apk")
+                if p.is_file()
+                and (
+                    p.name.endswith("-unsigned.apk")
+                    if build_type == "release"
+                    else "outputs/apk/debug/" in p.as_posix()
+                )
+            ),
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )
     if candidates:
         return candidates[0]
-    if fallback_apk.is_file():
+    if build_type == "release" and fallback_apk.is_file():
         return fallback_apk
-    raise FileNotFoundError(f"Unsigned APK not found under {android_build}")
+    raise FileNotFoundError(f"{build_type.title()} APK not found under {android_build}")
 
 
 def package_apk(args: argparse.Namespace) -> Path:
@@ -153,26 +163,25 @@ def package_apk(args: argparse.Namespace) -> Path:
 
     deploy_bin = args.qt_host_dir.resolve() / "bin" / f"androiddeployqt{_exe_suffix()}"
     apk_placeholder = android_build / "obs-studio.apk"
-    _run(
-        [
-            str(deploy_bin),
-            "--input",
-            str(deploy_json),
-            "--output",
-            str(android_build),
-            "--apk",
-            str(apk_placeholder),
-            "--depfile",
-            str(android_build / "obs-studio.d"),
-            "--builddir",
-            str(frontend_dir),
-            "--android-platform",
-            args.android_platform,
-            "--release",
-            "--aux-mode",
-        ],
-        cwd=frontend_dir,
-    )
+    deploy_cmd = [
+        str(deploy_bin),
+        "--input",
+        str(deploy_json),
+        "--output",
+        str(android_build),
+        "--apk",
+        str(apk_placeholder),
+        "--depfile",
+        str(android_build / "obs-studio.d"),
+        "--builddir",
+        str(frontend_dir),
+        "--android-platform",
+        args.android_platform,
+    ]
+    if args.build_type == "release":
+        deploy_cmd.append("--release")
+    deploy_cmd.append("--aux-mode")
+    _run(deploy_cmd, cwd=frontend_dir)
 
     _run(
         [
@@ -221,19 +230,19 @@ def package_apk(args: argparse.Namespace) -> Path:
     gradle_cmd = [str(args.gradle.resolve()), "--no-daemon"]
     if args.gradle_parallel:
         gradle_cmd.append("--parallel")
-    gradle_cmd.extend(["-p", str(android_build), "assembleRelease"])
+    gradle_cmd.extend(["-p", str(android_build), f"assemble{args.build_type.title()}"])
     if args.skip_lint:
-        gradle_cmd.extend(["-x", "lintVitalRelease"])
+        gradle_cmd.extend(["-x", f"lintVital{args.build_type.title()}"])
     _run(gradle_cmd)
 
-    unsigned_apk = locate_unsigned_apk(android_build, apk_placeholder)
-    if args.verify_unsigned or args.require_whip or args.require_nondebuggable:
-        _run([sys.executable, str(scripts_dir / "qt-android-ime" / "verify-runtime-apk.py"), str(unsigned_apk)])
-        _run([sys.executable, str(scripts_dir / "android-plugin-bundle.py"), "verify", str(unsigned_apk)])
+    apk = locate_apk(android_build, apk_placeholder, args.build_type)
+    if args.verify_unsigned or args.require_whip or args.require_nondebuggable or args.require_debuggable:
+        _run([sys.executable, str(scripts_dir / "qt-android-ime" / "verify-runtime-apk.py"), str(apk)])
+        _run([sys.executable, str(scripts_dir / "android-plugin-bundle.py"), "verify", str(apk)])
         verify_cmd = [
             sys.executable,
             str(scripts_dir / "verify-android-apk.py"),
-            str(unsigned_apk),
+            str(apk),
             "--native-dir",
             str(build_dir),
             "--aapt",
@@ -255,15 +264,17 @@ def package_apk(args: argparse.Namespace) -> Path:
             verify_cmd.append("--require-whip")
         if args.require_nondebuggable:
             verify_cmd.append("--require-nondebuggable")
+        if args.require_debuggable:
+            verify_cmd.append("--require-debuggable")
         _run(verify_cmd)
 
-    if args.unsigned_apk_out:
-        out_path = args.unsigned_apk_out.resolve()
+    if args.apk_out:
+        out_path = args.apk_out.resolve()
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(str(unsigned_apk) + "\n", encoding="utf-8", newline="\n")
+        out_path.write_text(str(apk) + "\n", encoding="utf-8", newline="\n")
 
-    print(f"Unsigned APK: {unsigned_apk}", flush=True)
-    return unsigned_apk
+    print(f"APK: {apk}", flush=True)
+    return apk
 
 
 def parse_args() -> argparse.Namespace:
@@ -280,7 +291,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gradle", type=Path, required=True)
     parser.add_argument("--android-platform", required=True)
     parser.add_argument("--build-tools", required=True)
-    parser.add_argument("--unsigned-apk-out", type=Path)
+    parser.add_argument("--build-type", choices=("debug", "release"), default="release")
+    parser.add_argument("--apk-out", "--unsigned-apk-out", dest="apk_out", type=Path)
     parser.add_argument("--expected-package")
     parser.add_argument("--clean-intermediates", action="store_true")
     parser.add_argument("--gradle-parallel", action="store_true")
@@ -288,6 +300,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--verify-unsigned", action="store_true")
     parser.add_argument("--require-whip", action="store_true")
     parser.add_argument("--require-nondebuggable", action="store_true")
+    parser.add_argument("--require-debuggable", action="store_true")
     return parser.parse_args()
 
 

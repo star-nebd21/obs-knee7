@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # CI 用的一站式 Android APK 构建（在已就位的 Ubuntu / workflow runner 上运行）。
 #
-#   bash scripts/ci-build-android.sh               完整：环境校验 → 依赖 → OBS → 打包 → 签名
+#   bash scripts/ci-build-android.sh               完整：环境校验 → 依赖 → OBS → 打包
 #   bash scripts/ci-build-android.sh configure     只跑 CMake configure（快速验证 CMake 改动）
 #
 # 与 scripts/build-frontend-apk-wsl.sh 的分工：后者面向本地 WSL 开发环境；
@@ -16,6 +16,7 @@
 #   JOBS            默认 nproc
 #   QT_ROOT         Qt 安装位置，默认 $HOME/Qt
 #   DL_ROOT         依赖源码临时下载位置（不缓存），默认 $ROOT/../obs-dl
+#   APK_BUILD_TYPE  debug 或 release，默认 release
 #   SIGN_KEYSTORE   给了且文件存在就签名；否则只出未签名包
 #   SIGN_KEY_ALIAS / SIGN_STORE_PASS / SIGN_KEY_PASS  签名三件套
 set -euo pipefail
@@ -41,6 +42,11 @@ JDK_VERSION="${JDK_VERSION:-21}"
 JOBS="${JOBS:-$(nproc)}"
 QT_ROOT="${QT_ROOT:-$HOME/Qt}"
 DL_ROOT="${DL_ROOT:-$ROOT/../obs-dl}"
+APK_BUILD_TYPE="${APK_BUILD_TYPE:-release}"
+case "$APK_BUILD_TYPE" in
+    debug|release) ;;
+    *) echo "FATAL: APK_BUILD_TYPE 必须是 debug 或 release（当前：$APK_BUILD_TYPE）" >&2; exit 1 ;;
+esac
 
 # 语义化版本比较：$1 >= $2 返回 0。
 version_ge() {
@@ -376,6 +382,10 @@ build_obs() {
 package_apk() {
     log "打包与预验（stage → androiddeployqt → Qt jar → Gradle → 验包）"
     local pkg_source="$ROOT/obs-studio/frontend/cmake/android"
+    local build_verification_flag=--require-nondebuggable
+    if [ "$APK_BUILD_TYPE" = "debug" ]; then
+        build_verification_flag=--require-debuggable
+    fi
     python3 "$SCRIPT_DIR/package-android-apk.py" \
         --build-dir "$BUILD_DIR" \
         --package-source "$pkg_source" \
@@ -389,20 +399,29 @@ package_apk() {
         --gradle "$GRADLE_BIN" \
         --android-platform "$PLATFORM" \
         --build-tools "$BUILD_TOOLS" \
+        --build-type "$APK_BUILD_TYPE" \
         --clean-intermediates \
         --gradle-parallel \
         --verify-unsigned \
         --require-whip \
-        --require-nondebuggable \
-        --unsigned-apk-out "$BUILD_DIR/.unsigned-apk-path"
+        "$build_verification_flag" \
+        --apk-out "$BUILD_DIR/.apk-path"
     local apk
-    apk="$(cat "$BUILD_DIR/.unsigned-apk-path")"
-    echo "  未签名 APK：$apk"
+    apk="$(cat "$BUILD_DIR/.apk-path")"
+    echo "  APK：$apk"
 }
 
 sign_apk() {
     local apk out
-    apk="$(cat "$BUILD_DIR/.unsigned-apk-path")"
+    apk="$(cat "$BUILD_DIR/.apk-path")"
+    if [ "$APK_BUILD_TYPE" = "debug" ]; then
+        out="$BUILD_DIR/OBS-Android-$ABI-debug.apk"
+        cp "$apk" "$out"
+        "$SDK/build-tools/$BUILD_TOOLS/apksigner" verify --verbose "$out"
+        echo "$out" > "$BUILD_DIR/.final-apk-path"
+        echo "  Debug APK：$out"
+        return
+    fi
     out="$BUILD_DIR/OBS-Android-$ABI-release.apk"
 
     if [ -z "${SIGN_KEYSTORE:-}" ] || [ ! -f "$SIGN_KEYSTORE" ]; then

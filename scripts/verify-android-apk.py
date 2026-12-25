@@ -211,6 +211,7 @@ def main():
     parser.add_argument('--readelf', type=Path, help='path to the NDK llvm-readelf executable')
     parser.add_argument('--require-whip', action='store_true')
     parser.add_argument('--require-nondebuggable', action='store_true')
+    parser.add_argument('--require-debuggable', action='store_true')
     args = parser.parse_args()
     versions = load_toolchain_versions()
     build_tools = versions.get('BUILD_TOOLS_VERSION', '36.0.0')
@@ -224,8 +225,11 @@ def main():
     try:
         print('APK SHA-256:', hashlib.sha256(args.apk.read_bytes()).hexdigest())
         badging = run_tool([aapt, 'dump', 'badging', args.apk])
-        if args.require_nondebuggable and re.search(r'^application-debuggable\b', badging, re.MULTILINE):
+        is_debuggable = bool(re.search(r'^application-debuggable\b', badging, re.MULTILINE))
+        if args.require_nondebuggable and is_debuggable:
             errors.append('APK sets android:debuggable=true')
+        if args.require_debuggable and not is_debuggable:
+            errors.append('APK does not set android:debuggable=true')
         package = re.search(r"package: name='([^']+)' versionCode='([^']+)' versionName='([^']*)'", badging)
         android_source = Path(__file__).resolve().parents[1] / 'obs-studio/frontend/cmake/android'
         manifest = ET.parse(android_source / 'AndroidManifest.xml').getroot()
